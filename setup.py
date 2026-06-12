@@ -7,8 +7,9 @@ from setuptools import find_packages, setup
 from setuptools.extension import Extension
 
 # needed for isolated environment
-sys.path.insert(0, str(Path(__file__).parent.resolve()))
-from scalene.scalene_config import scalene_version
+sys.path.insert(0, str(Path(__file__).parent.resolve() / "scalene"))
+import scalene_config
+scalene_version = scalene_config.scalene_version
 
 sys.path.pop(0)
 

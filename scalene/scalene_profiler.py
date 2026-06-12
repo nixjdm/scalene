@@ -61,7 +61,9 @@ from types import (
 from typing import (
     Any,
     Callable,
+    Dict,
     Generator,
+    Optional,
     cast,
 )
 
@@ -187,6 +189,7 @@ class Scalene:
     # the pid of the primary profiler
     __parent_pid = -1
     __initialized: bool = False
+    _last_json_profile: Optional[dict[str, Any]] = None
     __last_profiled: list[Filename | LineNumber | ByteCodeIndex] = [
         Filename("NADA"),
         LineNumber(0),
@@ -992,6 +995,7 @@ class Scalene:
                 reduced_profile=Scalene.__args.reduced_profile,
                 profile_async=Scalene.__args.async_profile,
             )
+            Scalene._last_json_profile = json_output
             # Since the default value returned for "there are no samples"
             # is `{}`, we use a sentinel value `{"is_child": True}`
             # when inside a child process to indicate that there are samples, but they weren't
@@ -2111,6 +2115,187 @@ class Scalene:
 builtins.profile = Scalene._profile  # type: ignore
 
 
+# Programmatic session state to hold the last JSON profile data
+_last_profile: Optional[dict[str, Any]] = None
+
+def get_last_profile() -> Optional[dict[str, Any]]:
+    """Return the raw JSON dictionary of the most recently run programmatic profile."""
+    return _last_profile
+
+def _is_libscalene_preloaded() -> bool:
+    """Return True if libscalene is preloaded in the environment."""
+    import os
+    import sys
+    if sys.platform == "win32":
+        return True
+    preload_var = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+    env_val = os.environ.get(preload_var, "")
+    return "libscalene" in env_val
+
+def _parse_profile_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Parse and translate programmatic options into ScaleneArguments compatible dictionary."""
+    from scalene.scalene_arguments import _set_defaults
+    arg_dict = _set_defaults()
+
+    # Default output formatting behaves like standard Scalene JSON export
+    arg_dict["json"] = True
+    arg_dict["cli"] = False
+    arg_dict["html"] = False
+    arg_dict["outfile"] = "scalene-profile.json"
+
+    # Shortcuts
+    if kwargs.get("cpu_only", False):
+        kwargs["cpu"] = True
+        kwargs["gpu"] = False
+        kwargs["memory"] = False
+    elif kwargs.get("gpu_only", False):
+        kwargs["cpu"] = False
+        kwargs["gpu"] = True
+        kwargs["memory"] = False
+    elif kwargs.get("memory_only", False):
+        kwargs["cpu"] = False
+        kwargs["gpu"] = False
+        kwargs["memory"] = True
+
+    if "stdout" in kwargs:
+        if kwargs["stdout"]:
+            arg_dict["json"] = False
+            arg_dict["cli"] = True
+        else:
+            arg_dict["json"] = True
+            arg_dict["cli"] = False
+
+    shortcut_keys = {"cpu_only", "gpu_only", "memory_only", "stdout"}
+    for key, value in kwargs.items():
+        if key not in shortcut_keys:
+            arg_dict[key] = value
+
+    return arg_dict
+
+
+def _start_profiling(caller_frame_or_func: Any = None, options: Optional[dict[str, Any]] = None) -> None:
+    """Set up and start programmatic profiling."""
+    import inspect
+    import os
+    import sys
+    import warnings
+    from scalene.scalene_arguments import ScaleneArguments
+    from scalene.scalene_statistics import Filename
+    from scalene.scalene_tracer import initialize_tracer, set_use_legacy_tracer, set_use_python_callback
+
+    parsed_options = _parse_profile_kwargs(options or {})
+
+    # Graceful preloading checks
+    if parsed_options.get("memory", True) and not _is_libscalene_preloaded():
+        warnings.warn(
+            "Scalene: memory profiling is disabled because libscalene is not preloaded. "
+            "Please run with `scalene run --off` if you require memory profiling.",
+            RuntimeWarning
+        )
+        parsed_options["memory"] = False
+
+    arguments = ScaleneArguments(**parsed_options)
+
+    # Path resolution for appropriate code targeting
+    if caller_frame_or_func and inspect.isroutine(caller_frame_or_func):
+        prog_name = inspect.getfile(caller_frame_or_func)
+    else:
+        frame = inspect.currentframe()
+        # Walk up to skip scalene package frames
+        while frame:
+            filename = frame.f_code.co_filename
+            if "scalene" not in filename:
+                break
+            frame = frame.f_back
+        prog_name = frame.f_code.co_filename if frame else "programmatic"
+
+    prog_name = os.path.abspath(prog_name)
+    program_path = os.path.dirname(prog_name)
+    arguments.program_path = program_path
+
+    # Initialize or update Scalene instance
+    if not Scalene._Scalene__initialized:
+        Scalene._Scalene__signal_manager.setup_lifecycle_signals(
+            Scalene._start_signal_handler,
+            Scalene._stop_signal_handler,
+            Scalene._interruption_handler,
+        )
+        Scalene._Scalene__stats.clear_all()
+        Scalene._process_args(arguments)
+        Scalene._Scalene__program_being_profiled = Filename(prog_name)
+        Scalene._Scalene__program_path = Filename(program_path)
+        # Create profiler instance
+        _ = Scalene(arguments, Filename(prog_name))
+        Scalene.set_initialized()
+    else:
+        Scalene._process_args(arguments)
+        Scalene._Scalene__program_being_profiled = Filename(prog_name)
+        Scalene._Scalene__program_path = Filename(program_path)
+        # Create profiler instance to update modular components
+        _ = Scalene(arguments, Filename(prog_name))
+
+    # Initialize and populate tracer if memory profiling is active
+    if Scalene._Scalene__args.memory:
+        from scalene import pywhere
+        pywhere.populate_struct()
+        if hasattr(Scalene._Scalene__args, "use_legacy_tracer") and Scalene._Scalene__args.use_legacy_tracer:
+            set_use_legacy_tracer(True)
+        if hasattr(Scalene._Scalene__args, "use_python_callback") and Scalene._Scalene__args.use_python_callback:
+            set_use_python_callback(True)
+        initialize_tracer(
+            Scalene._Scalene__last_profiled,
+            Scalene._Scalene__invalidate_queue,
+            Scalene._should_trace,
+        )
+
+    # Initialize library profilers if GPU is active
+    if Scalene._Scalene__args.gpu:
+        Scalene._Scalene__library_profilers.initialize()
+        Scalene._Scalene__library_profilers.start_all()
+
+    # Start the profiler
+    Scalene.start()
+
+
+def _stop_profiling() -> None:
+    """Stop programmatic profiling and record outputs."""
+    import sys
+    from scalene.scalene_tracer import disable_tracing, cleanup_tracer
+
+    Scalene.stop()
+    Scalene._Scalene__library_profilers.stop_all()
+    Scalene._merge_library_profiler_timing()
+
+    if Scalene._Scalene__args.memory:
+        from scalene import pywhere
+        disable_tracing()
+        cleanup_tracer()
+        pywhere.depopulate_struct()
+
+    # Drain allocations
+    if Scalene._Scalene__memory_profiler:
+        Scalene._Scalene__memory_profiler.process_malloc_free_samples(
+            Scalene._Scalene__start_time,
+            Scalene._Scalene__args,
+            Scalene._Scalene__invalidate_mutex,
+            Scalene._Scalene__invalidate_queue,
+        )
+
+    last_file, last_line, _ = Scalene.last_profiled_tuple()
+    stats = Scalene._Scalene__stats
+    stats.memory_stats.memory_malloc_count[last_file][last_line] += 1
+    stats.memory_stats.memory_aggregate_footprint[last_file][
+        last_line
+    ] += stats.memory_stats.memory_current_highwater_mark[last_file][last_line]
+
+    # Render/Write profile
+    Scalene.output_profile(program_args=[])
+
+    # Save to module state
+    global _last_profile
+    _last_profile = Scalene._last_json_profile
+
+
 def start() -> None:
     """Start profiling."""
     Scalene.start()
@@ -2127,6 +2312,69 @@ def enable_profiling() -> Generator[None, None, None]:
     start()
     yield
     stop()
+
+
+class profile:
+    """Unified Scalene API supporting decorator, parameterized decorator, and context manager usage."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._fn: Optional[Callable[..., Any]] = None
+        self._options: Dict[str, Any] = {}
+
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            # Used directly as @scalene.profile
+            self._fn = args[0]
+        else:
+            # Parameters passed, e.g., @scalene.profile(cpu_only=True) or with scalene.profile(...)
+            self._options = kwargs
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self._fn is not None:
+            # Acts as decorated wrapper
+            _start_profiling(self._fn, self._options)
+            try:
+                return self._fn(*args, **kwargs)
+            finally:
+                _stop_profiling()
+        else:
+            # Used as parameterized decorator: @scalene.profile(cpu_only=True)
+            if len(args) == 1 and callable(args[0]):
+                new_profile = profile()
+                new_profile._fn = args[0]
+                new_profile._options = self._options
+                return new_profile
+            raise ValueError("Expected a single callable argument for decoration.")
+
+    def __enter__(self) -> "profile":
+        _start_profiling(options=self._options)
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        _stop_profiling()
+
+
+def profile_context(**options: Any) -> profile:
+    """Return a dedicated context manager for programmatic profiling."""
+    return profile(**options)
+
+
+def profile_decorator(**options: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Return a dedicated decorator for programmatic profiling with arguments."""
+    return profile(**options)
+
+
+def profile_run(
+    callable_obj: Callable[..., Any],
+    *args: Any,
+    _scalene_options: Optional[Dict[str, Any]] = None,
+    **kwargs: Any
+) -> Any:
+    """Directly profile and return the execution of callable_obj(*args, **kwargs)."""
+    _start_profiling(callable_obj, _scalene_options)
+    try:
+        return callable_obj(*args, **kwargs)
+    finally:
+        _stop_profiling()
 
 
 if __name__ == "__main__":
